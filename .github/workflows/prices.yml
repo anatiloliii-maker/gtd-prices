@@ -1,0 +1,140 @@
+name: prices
+
+# Every 20 minutes: reads the FunPay category once and publishes gtd_price_cache.json on the "data" branch.
+# GitHub may start a run a few minutes late. In a public repository this costs nothing.
+on:
+  schedule:
+    - cron: "7,27,47 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: prices
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read FunPay
+        env:
+          FUNPAY_PROXY: ${{ secrets.FUNPAY_PROXY }}
+        run: |
+          mkdir -p out
+          cat > fetch_prices.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Reads the FunPay category page once and writes gtd_price_cache.json (the same format the Chrome extension makes).
+
+          The markup is ASSUMED (taken from the Chrome extension's parser, which was written from memory and has not been checked against
+          the live site). If no lots are recognised the script writes nothing and exits with an error, so an old good file is never replaced
+          by an empty one.
+          Exit codes: 0 ok, 2 FunPay refused (403/429), 3 page read but no lots recognised, 4 network error.
+          """
+          import argparse, html, json, os, re, sys, time, urllib.error, urllib.request
+
+          URL = "https://funpay.com/lots/3634/"
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+          MAX_BYTES = 6_000_000
+
+
+          def strip_tags(text):
+              return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]*>", " ", text))).strip()
+
+
+          def parse_lots(page):
+              lots, seen = [], set()
+              for match in re.finditer(r"<a\s([^>]*)>([\s\S]*?)</a>", page):
+                  attrs, body = match.group(1), match.group(2)
+                  if not re.search(r"\btc-item\b", attrs):
+                      continue
+                  ident = re.search(r"offer\?id=(\d+)", attrs)
+                  title = re.search(r"tc-desc-text[^>]*>([\s\S]*?)</div>", body)
+                  price_tag = re.search(r"<div\s([^>]*tc-price[^>]*)>", body)
+                  price = None
+                  if price_tag:
+                      raw = re.search(r'data-s="([^"]*)"', price_tag.group(1))
+                      try:
+                          price = float(raw.group(1)) if raw else None
+                      except ValueError:
+                          price = None
+                  if not ident or not title or price is None or price != price or ident.group(1) in seen:
+                      continue
+                  seen.add(ident.group(1))
+                  seller = re.search(r"media-user-name[^>]*>([\s\S]*?)</div>", body)
+                  unit = re.search(r'class="unit">([^<]*)<', body)
+                  lots.append({
+                      "id": ident.group(1),
+                      "title": strip_tags(title.group(1))[:300],
+                      "price": price,
+                      "unit": strip_tags(unit.group(1))[:8] if unit else "",
+                      "seller": strip_tags(seller.group(1))[:80] if seller else "",
+                      "online": bool(re.search(r'data-online="1"', attrs)),
+                  })
+              return lots
+
+
+          def fetch(url, proxy):
+              handlers = [urllib.request.ProxyHandler({"https": proxy, "http": proxy})] if proxy else []
+              opener = urllib.request.build_opener(*handlers)
+              request = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8", "Accept": "text/html"})
+              with opener.open(request, timeout=30) as response:
+                  return response.read(MAX_BYTES + 1).decode("utf-8", "replace")
+
+
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--url", default=URL)
+              parser.add_argument("--out", default="gtd_price_cache.json")
+              parser.add_argument("--check", action="store_true", help="only report whether FunPay answers and how many lots are recognised")
+              args = parser.parse_args()
+              proxy = os.environ.get("FUNPAY_PROXY", "").strip() or None
+              print("fetching %s %s" % (args.url, "via proxy" if proxy else "directly"))
+              try:
+                  page = fetch(args.url, proxy)
+              except urllib.error.HTTPError as error:
+                  print("FunPay answered HTTP %d" % error.code)
+                  if error.code in (403, 429):
+                      print("The server address is refused. Set the FUNPAY_PROXY secret to a proxy address (http://user:pass@host:port).")
+                      return 2
+                  return 4
+              except Exception as error:  # network problems, DNS, timeouts, bad proxy
+                  print("network error: %s" % error)
+                  return 4
+              if len(page) > MAX_BYTES:
+                  print("page is larger than %d bytes, refusing it" % MAX_BYTES)
+                  return 3
+              lots = parse_lots(page)
+              print("page: %d characters, lots recognised: %d" % (len(page), len(lots)))
+              if not lots:
+                  print("No lots recognised: the markup differs from the expected one. Start of the page:")
+                  print(page[:400].replace("\n", " "))
+                  return 3
+              if args.check:
+                  return 0
+              data = {"url": args.url, "at": int(time.time()), "lots": lots}
+              os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+              temp = args.out + ".tmp"
+              with open(temp, "w", encoding="utf-8") as handle:
+                  json.dump(data, handle, ensure_ascii=False, separators=(",", ":"))
+              os.replace(temp, args.out)
+              print("wrote %s (%d lots)" % (args.out, len(lots)))
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYEOF
+          python3 fetch_prices.py --out out/gtd_price_cache.json
+
+      - name: Publish (one commit on the data branch, history is not kept)
+        run: |
+          cd out
+          git init -q -b data
+          git config user.name "prices-bot"
+          git config user.email "prices-bot@users.noreply.github.com"
+          git add gtd_price_cache.json
+          git commit -q -m "prices $(date -u +%FT%TZ)"
+          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data
